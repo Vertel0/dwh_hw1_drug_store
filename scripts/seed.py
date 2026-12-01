@@ -9,7 +9,7 @@ import argparse
 import random
 import sys
 from datetime import datetime, timedelta, timezone, date
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 import psycopg2
 from psycopg2.extras import execute_values
 
@@ -308,7 +308,7 @@ def seed_wms(conn, rng, n_batches=3500, n_purchases=6000, n_movements=22000, n_s
         rcv_dt = ord_dt + timedelta(days=rng.randint(2, 10))
         qty = round(rng.uniform(50.0, 500.0), 3)
         unit_cost = round(rng.uniform(30.0, 800.0), 2)
-        line_cost = float(round(Decimal(str(qty)) * Decimal(str(unit_cost)), 2))
+        line_cost = float((Decimal(str(qty)) * Decimal(str(unit_cost))).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
         
         purchases.append((
             po_bk, line_no, sup_id, sup_bk, dc_id, dc_bk, sku_bk, b_id, batch_bk,
@@ -598,11 +598,11 @@ def seed_pos(conn, rng, n_receipts=22000, n_pharmacies=35, n_sku=600, n_batches=
                         
                     qty = float(rng.choice([1.0, 2.0, 3.0]))
                     if rng.random() < 0.10:
-                        disc = round(unit_price * qty * 0.10, 2)
+                        disc = float((Decimal(str(unit_price)) * Decimal(str(qty)) * Decimal("0.10")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
                     else:
                         disc = 0.00
                         
-                    line_amt = round(qty * unit_price - disc, 2)
+                    line_amt = float((Decimal(str(qty)) * Decimal(str(unit_price)) - Decimal(str(disc))).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
                     calc_total += line_amt
                     calc_disc += disc
                     

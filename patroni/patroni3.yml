@@ -42,6 +42,8 @@ postgresql:
   data_dir: /var/lib/postgresql/data
   bin_dir: /usr/lib/postgresql/18/bin
   pgpass: /tmp/pgpass
+  basebackup:
+    - checkpoint: fast
   authentication:
     replication:
       username: replicator
