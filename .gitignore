@@ -1,0 +1,41 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+env/
+
+# Environment & local secrets
+.env
+.env.*
+!.env.example
+
+# PostgreSQL data, dumps, backups, logs
+pgdata/
+data/
+*.sql.gz
+*.dump
+*.bak
+*.tar
+*.tar.gz
+*.zip
+*.log
+
+# Media & binary artifacts
+*.mp4
+*.mov
+*.avi
+*.mkv
+*.exe
+*.bat
+
+# OS & IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo

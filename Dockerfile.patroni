@@ -1,0 +1,9 @@
+FROM postgres:18
+RUN apt-get update -qq && apt-get install -y -qq python3-pip python3-psycopg2 curl && \
+    pip install --break-system-packages patroni python-etcd && \
+    sed -i "s/state = (m.data.get('replication_state', '') if role != 'leader' else '') or m.data.get('state', '')/state = m.data.get('state', '')/g" /usr/local/lib/python3.*/dist-packages/patroni/utils.py && \
+    rm -rf /var/lib/apt/lists/*
+COPY scripts/patroni_post_init.sh /scripts/patroni_post_init.sh
+RUN chmod +x /scripts/patroni_post_init.sh
+COPY migrations /migrations
+COPY patroni /etc/patroni
