@@ -1,0 +1,48 @@
+version: 1
+
+team:
+  github_logins:
+    - Vertel0
+  solo: true
+
+# Имена переменных окружения с DSN пользователей с правами на чтение контрактов ДЗ №1.
+sources:
+  crm: HW02_CRM_DSN
+  catalog: HW02_CATALOG_DSN
+  pos: HW02_POS_DSN
+  wms: HW02_WMS_DSN
+
+# Целевой OLAP-движок: Trino поверх Apache Iceberg (REST Catalog) и MinIO (S3).
+# contract_dwh — схема в каталоге iceberg.
+target:
+  engine: trino
+  host: localhost
+  port: 8080
+  user: checker
+  catalog: iceberg
+  http_scheme: http
+
+# Все Kafka-топики с CDC-событиями, которые возвращает check_fixture.
+kafka:
+  bootstrap_servers: localhost:9092
+  topics:
+    crm.public.customer: {service: crm, table: public.customer}
+    crm.public.consent: {service: crm, table: public.consent}
+    catalog.public.sku: {service: catalog, table: public.sku}
+    catalog.public.inn: {service: catalog, table: public.inn}
+    catalog.public.sku_inn: {service: catalog, table: public.sku_inn}
+    catalog.public.price: {service: catalog, table: public.price}
+    catalog.public.sku_history: {service: catalog, table: public.sku_history}
+    pos.public.pharmacy: {service: pos, table: public.pharmacy}
+    pos.public.receipt: {service: pos, table: public.receipt}
+    pos.public.receipt_line: {service: pos, table: public.receipt_line}
+    wms.public.supplier: {service: wms, table: public.supplier}
+    wms.public.distribution_center: {service: wms, table: public.distribution_center}
+    wms.public.batch: {service: wms, table: public.batch}
+    wms.public.purchase_line: {service: wms, table: public.purchase_line}
+    wms.public.movement: {service: wms, table: public.movement}
+
+# Команды для авточекера.
+commands:
+  fixture: [python3, scripts/check_fixture.py]
+  load: [python3, scripts/load_dds.py]

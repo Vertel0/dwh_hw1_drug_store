@@ -168,3 +168,28 @@
 | **Аналитика розничных продаж** | `receipt_dt`, `pharmacy_name`, `region`, `sku_name`, `category`, `is_rx`, `qty`, `revenue`, `discount`, `payment_method` | `pos.v_receipt` (дата, аптека, чек), `pos.v_receipt_line` (количество, выручка, скидка, признак Rx), `pos.v_payment` (метод оплаты), `catalog.v_sku` (категория), `pos.v_pharmacy` (гео) |
 | **Эффективность программы лояльности** | `month`, `loyalty_level`, `active_cards_count`, `bonus_burn_rate`, `avg_receipt_with_card`, `avg_receipt_no_card` | `crm.v_customer` (уровни лояльности), `crm.v_loyalty_card` (балансы, статусы), `pos.v_receipt` (сравнение чеков с `customer_bk` и без) |
 | **Мониторинг сроков годности и списаний** | `batch_bk`, `sku`, `expiry_date`, `days_to_expiry`, `qty_on_hand`, `location_bk` | `wms.v_stock` (текущие остатки), `wms.v_batch` (срок годности, дата изготовления), `catalog.v_sku` (наименование) |
+
+
+---
+
+## 9. Дополнение к карте склейки для ДЗ №2 (`raw → dwh_detailed → contract_dwh`)
+
+| Сущность / атрибут | Основной источник | Физическая таблица и ключ Kafka | Топик / raw | Таблица DDS и ключ | Представление и поле контракта |
+|---|---|---|---|---|---|
+| Позиция чека и атрибуты заголовка | POS | `public.receipt` (`{"id": ...}`), `public.receipt_line` (`{"id": ...}`) | `pos.public.receipt`, `pos.public.receipt_line` → `raw.cdc_events` | `stg_receipt_header`, `stg_receipt_line` → `fact_sale_line` `(receipt_bk, line_no)` | `contract_dwh.v_sale_line` (16 полей; `customer_bk` маскируется в `NULL` при `dim_customer.is_deleted = true`, знак `line_amount` сохранён как в источнике) |
+| Строка закупки | WMS | `public.purchase_line` (`{"id": ...}`) | `wms.public.purchase_line` → `raw.cdc_events` | `fact_purchase_line` `(purchase_bk, line_no)` | `contract_dwh.v_purchase_line` (12 полей) |
+| Движение партии | WMS | `public.movement` (`{"id": ...}`) | `wms.public.movement` → `raw.cdc_events` | `fact_movement` `movement_bk` | `contract_dwh.v_movement` (11 полей; `dst_bk` маскируется в `NULL`, если `dst_type = 'customer'` и клиент удалён) |
+| Товар и история | Каталог | `public.sku` (`{"id": ...}`), `public.sku_inn` (`{"inn_id": ..., "sku_id": ...}`), `public.inn` (`{"id": ...}`), `public.sku_history` (`{"id": ...}`) | `catalog.public.sku`, `catalog.public.sku_inn`, `catalog.public.inn`, `catalog.public.sku_history` → `raw.cdc_events` | `stg_sku_raw`, `stg_sku_inn`, `stg_inn` → `dim_sku` (`sku`); `dim_sku_history` `(sku, valid_from)` | `contract_dwh.v_sku` (10 полей, `is_deleted = false`); `contract_dwh.v_sku_history` (6 полей: `sku`, `sku_name`, `category`, `is_rx`, `valid_from`, `valid_to`) |
+| Версии цен и область действия | Каталог | `public.price` (`{"id": ...}`) | `catalog.public.price` → `raw.cdc_events` | `dim_price_history` `(sku, price_scope, scope_bk, valid_from)` | `contract_dwh.v_price_history` (8 полей, `is_current = (valid_to IS NULL)`) |
+| Клиент и soft delete | CRM | `public.customer` (`{"id": ...}`, **исключены `full_name`, `phone`, `email`** в Debezium), `public.consent` (`{"id": ...}`) | `crm.public.customer`, `crm.public.consent` → `raw.cdc_events` | `stg_consent` → `dim_customer` (`customer_bk`) | `contract_dwh.v_customer` (8 полей, `is_deleted = false`, `marketing_opt_in` из `stg_consent`) |
+| Аптека | POS | `public.pharmacy` (`{"id": ...}`) | `pos.public.pharmacy` → `raw.cdc_events` | `dim_pharmacy` `pharmacy_bk` | `contract_dwh.v_pharmacy` (8 полей) |
+| Партия, поставщик и РЦ | WMS | `public.batch` (`{"id": ...}`), `public.supplier` (`{"id": ...}`), `public.distribution_center` (`{"id": ...}`) | `wms.public.batch`, `wms.public.supplier`, `wms.public.distribution_center` → `raw.cdc_events` | `dim_batch` (`batch_bk`), `dim_supplier` (`supplier_bk`), `dim_distribution_center` (`dc_bk`) | `contract_dwh.v_batch` (6 полей), `contract_dwh.v_supplier` (4 поля), `contract_dwh.v_distribution_center` (5 полей) |
+| Диагностика CDC и батчей | Все | Все 15 топиков Kafka | `iceberg.raw.cdc_events` (`s3://raw/`) | `dwh_detailed.meta_load_batches`, `dwh_detailed.meta_watermarks` | `contract_dwh.v_cdc_events` (дедупликация по `(topic, partition_id, kafka_offset)`), `contract_dwh.v_load_batches` (1 строка на `batch_id`) |
+
+### Сопоставление ключей, lineage и трактовка истории
+- **Кросс-сервисное сопоставление:** единые бизнес-ключи без суррогатных `*_sk` (`sku`, `customer_bk`, `batch_bk`, `pharmacy_bk`, `supplier_bk`, `dc_bk`).
+- **Lineage (`source_system`, `batch_id`, `loaded_at`):** хранится прямо в каждой таблице `dwh_detailed.fact_*` и `dwh_detailed.dim_*`. Для составного факта `fact_sale_line` основной источник — `pos` (связанные ключи: `customer_bk` → `crm`, `sku` → `catalog`, `batch_bk` → `wms`). Для `dim_customer` основной источник — `crm` (`marketing_opt_in` из `crm.consent`). Для `dim_sku` основной источник — `catalog` (`inn_name` из `catalog.sku_inn` + `catalog.inn`).
+- **Время версий (UTC, `[valid_from, valid_to)`):**
+  - **История уже имелась в источнике:** `catalog.price` (`valid_from`, `valid_to`, защита от пересечений `EXCLUDE USING gist`).
+  - **История начинается со снимка:** `dim_sku_history` (`sku_name`, `category`, `is_rx`) — поскольку `seed.py` оставляет `catalog.sku_history` пустой, первая версия строится из snapshot-событий `catalog.public.sku` (`op = 'r'`) с `valid_from = after.updated_at` и `valid_to = NULL`; последующие изменения в `catalog.public.sku` закрывают предыдущий интервал и открывают новый детерминированно по `after.updated_at`.
+- **Обработка дат и чисел из Debezium:** `decimal.handling.mode = string` (точные `DECIMAL`), `DATE` приходит числом дней от `1970-01-01` (`date_add('day', ..., DATE '1970-01-01')`), `TIMESTAMPTZ` — ISO-8601 UTC (`from_iso8601_timestamp`).

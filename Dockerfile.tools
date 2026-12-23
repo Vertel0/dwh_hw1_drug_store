@@ -1,0 +1,14 @@
+FROM python:3.11-slim
+
+WORKDIR /app
+
+RUN pip install --no-cache-dir \
+    "psycopg2-binary>=2.9,<3" \
+    "PyYAML>=6,<7" \
+    "trino>=0.334,<1" \
+    "confluent-kafka>=2.6,<3"
+
+COPY scripts /app/scripts
+COPY sql /app/sql
+
+ENV PYTHONUNBUFFERED=1

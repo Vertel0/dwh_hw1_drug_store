@@ -1,141 +1,340 @@
 services:
-  etcd1:
-    image: quay.io/coreos/etcd:v3.5.9
-    container_name: etcd1
+  # === Источники ДЗ №1: единый PostgreSQL 18 с 4 БД (экономия RAM на hw2) ===
+  postgres:
+    image: postgres:18
+    container_name: hw02-postgres
+    restart: unless-stopped
+    command:
+      - postgres
+      - -c
+      - wal_level=logical
+      - -c
+      - max_replication_slots=10
+      - -c
+      - max_wal_senders=10
+      - -c
+      - shared_buffers=128MB
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: "${PG_SUPERUSER_PASSWORD:-postgres}"
+      DEBEZIUM_PG_PASSWORD: "${DEBEZIUM_PG_PASSWORD:-debezium}"
+    ports:
+      - "5000:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql
+      - ./migrations:/migrations:ro
+      - ./scripts/pg_init_hw02.sh:/docker-entrypoint-initdb.d/01_init_hw02.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d postgres"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  hw01-init:
+    build:
+      context: .
+      dockerfile: Dockerfile.tools
+    image: hw02-tools:latest
+    container_name: hw01-init
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PG_HOST: postgres
+      PG_PORT: "5432"
+      PATRONI_API: ""
+      HW01_SEED: "${HW01_SEED:-42}"
+      DEBEZIUM_PG_USER: "${DEBEZIUM_PG_USER:-debezium}"
+      DEBEZIUM_PG_PASSWORD: "${DEBEZIUM_PG_PASSWORD:-debezium}"
+      HW02_CRM_WRITE_DSN: "postgresql://app:app@postgres:5432/crm_service_db"
+      HW02_CATALOG_WRITE_DSN: "postgresql://app:app@postgres:5432/catalog_service_db"
+      HW02_POS_WRITE_DSN: "postgresql://app:app@postgres:5432/pos_service_db"
+      HW02_WMS_WRITE_DSN: "postgresql://app:app@postgres:5432/wms_service_db"
+    volumes:
+      - ./scripts:/app/scripts:ro
+    command: ["python3", "/app/scripts/init_sources.py"]
+
+  # === S3-совместимое объектное хранилище (MinIO drop-in: pgsty/silo) ===
+  minio:
+    image: pgsty/silo:latest
+    container_name: hw02-minio
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: "${MINIO_ROOT_USER:-minioadmin}"
+      MINIO_ROOT_PASSWORD: "${MINIO_ROOT_PASSWORD:-minioadmin}"
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:9000/minio/health/live >/dev/null"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  minio-init:
+    image: pgsty/mc:latest
+    container_name: hw02-minio-init
+    restart: "no"
+    depends_on:
+      minio:
+        condition: service_healthy
+    environment:
+      MINIO_ROOT_USER: "${MINIO_ROOT_USER:-minioadmin}"
+      MINIO_ROOT_PASSWORD: "${MINIO_ROOT_PASSWORD:-minioadmin}"
+      RAW_BUCKET: "${RAW_BUCKET:-raw}"
+      WAREHOUSE_BUCKET: "${WAREHOUSE_BUCKET:-warehouse}"
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        until mc alias set local http://minio:9000 "$$MINIO_ROOT_USER" "$$MINIO_ROOT_PASSWORD"; do
+          echo "Waiting for MinIO/Silo..."
+          sleep 2
+        done
+        mc mb --ignore-existing "local/$$RAW_BUCKET"
+        mc mb --ignore-existing "local/$$WAREHOUSE_BUCKET"
+        mc ls local
+        echo "MinIO buckets ready!"
+
+  # === Iceberg REST Catalog ===
+  iceberg-rest:
+    image: apache/iceberg-rest-fixture:1.8.1
+    container_name: hw02-iceberg-rest
+    user: "0:0"
+    restart: unless-stopped
+    depends_on:
+      minio-init:
+        condition: service_completed_successfully
+    environment:
+      AWS_ACCESS_KEY_ID: "${MINIO_ROOT_USER:-minioadmin}"
+      AWS_SECRET_ACCESS_KEY: "${MINIO_ROOT_PASSWORD:-minioadmin}"
+      AWS_REGION: us-east-1
+      JAVA_TOOL_OPTIONS: "-Xmx256M"
+      CATALOG_WAREHOUSE: "s3://${WAREHOUSE_BUCKET:-warehouse}/"
+      CATALOG_IO__IMPL: org.apache.iceberg.aws.s3.S3FileIO
+      CATALOG_S3_ENDPOINT: http://minio:9000
+      CATALOG_S3_PATH__STYLE__ACCESS: "true"
+      CATALOG_BACKEND: jdbc
+      CATALOG_URI: jdbc:sqlite:file:/data/iceberg_catalog.db
+    ports:
+      - "8181:8181"
+    volumes:
+      - iceberg_catalog_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8181/v1/config >/dev/null"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  # === Trino (single-node SQL движок поверх Iceberg + MinIO) ===
+  trino:
+    image: trinodb/trino:476
+    container_name: hw02-trino
+    restart: unless-stopped
+    depends_on:
+      iceberg-rest:
+        condition: service_healthy
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./trino/jvm.config:/etc/trino/jvm.config:ro
+      - ./trino/config.properties:/etc/trino/config.properties:ro
+      - ./trino/catalog:/etc/trino/catalog:ro
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8080/v1/info | grep -q '\"starting\":false'"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+
+  # === Инициализация DDL схем raw, dwh_detailed и 13 VIEW в contract_dwh ===
+  init-dwh:
+    image: hw02-tools:latest
+    container_name: hw02-init-dwh
+    restart: "no"
+    depends_on:
+      trino:
+        condition: service_healthy
+      hw01-init:
+        condition: service_completed_successfully
+    environment:
+      TRINO_HOST: trino
+      TRINO_PORT: "8080"
+      TRINO_USER: "${TRINO_USER:-admin}"
+      TRINO_CATALOG: "${TRINO_CATALOG:-iceberg}"
+    volumes:
+      - ./scripts:/app/scripts:ro
+    command: ["python3", "/app/scripts/init_dwh.py"]
+
+  # === Kafka (KRaft, без Zookeeper) ===
+  kafka:
+    image: apache/kafka:3.9.1
+    container_name: hw02-kafka
     restart: unless-stopped
     environment:
-      ETCD_NAME: etcd1
-      ETCD_INITIAL_ADVERTISE_PEER_URLS: http://etcd1:2380
-      ETCD_LISTEN_PEER_URLS: http://0.0.0.0:2380
-      ETCD_LISTEN_CLIENT_URLS: http://0.0.0.0:2379
-      ETCD_ADVERTISE_CLIENT_URLS: http://etcd1:2379
-      ETCD_INITIAL_CLUSTER_TOKEN: etcd-cluster-hw01
-      ETCD_INITIAL_CLUSTER: etcd1=http://etcd1:2380,etcd2=http://etcd2:2380,etcd3=http://etcd3:2380
-      ETCD_INITIAL_CLUSTER_STATE: new
+      KAFKA_NODE_ID: "1"
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:29093
+      KAFKA_LISTENERS: INTERNAL://0.0.0.0:29092,EXTERNAL://0.0.0.0:9092,CONTROLLER://0.0.0.0:29093
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:29092,EXTERNAL://localhost:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: "1"
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: "0"
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_HEAP_OPTS: "-Xmx256M -Xms128M"
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+    ports:
+      - "9092:9092"
     volumes:
-      - etcd1_data:/etcd-data
+      - kafka_data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:29092 --list >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
 
-  etcd2:
-    image: quay.io/coreos/etcd:v3.5.9
-    container_name: etcd2
+  # === Предварительное создание всех 15 топиков (включая пустые после snapshot) ===
+  kafka-init:
+    image: apache/kafka:3.9.1
+    container_name: hw02-kafka-init
+    restart: "no"
+    depends_on:
+      kafka:
+        condition: service_healthy
+    entrypoint:
+      - /bin/bash
+      - -c
+      - |
+        set -e
+        TOPICS=(
+          crm.public.customer
+          crm.public.consent
+          catalog.public.sku
+          catalog.public.inn
+          catalog.public.sku_inn
+          catalog.public.price
+          catalog.public.sku_history
+          pos.public.pharmacy
+          pos.public.receipt
+          pos.public.receipt_line
+          wms.public.supplier
+          wms.public.distribution_center
+          wms.public.batch
+          wms.public.purchase_line
+          wms.public.movement
+        )
+        for t in "$${TOPICS[@]}"; do
+          /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:29092 \
+            --create --if-not-exists --topic "$$t" --partitions 1 --replication-factor 1
+        done
+        echo "All 15 Kafka topics ready:"
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:29092 --list | sort
+
+  # === Debezium Connect (4 коннектора PostgreSQL -> Kafka) ===
+  debezium:
+    image: debezium/connect:2.7.3.Final
+    container_name: hw02-debezium
     restart: unless-stopped
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+      hw01-init:
+        condition: service_completed_successfully
     environment:
-      ETCD_NAME: etcd2
-      ETCD_INITIAL_ADVERTISE_PEER_URLS: http://etcd2:2380
-      ETCD_LISTEN_PEER_URLS: http://0.0.0.0:2380
-      ETCD_LISTEN_CLIENT_URLS: http://0.0.0.0:2379
-      ETCD_ADVERTISE_CLIENT_URLS: http://etcd2:2379
-      ETCD_INITIAL_CLUSTER_TOKEN: etcd-cluster-hw01
-      ETCD_INITIAL_CLUSTER: etcd1=http://etcd1:2380,etcd2=http://etcd2:2380,etcd3=http://etcd3:2380
-      ETCD_INITIAL_CLUSTER_STATE: new
-    volumes:
-      - etcd2_data:/etcd-data
+      BOOTSTRAP_SERVERS: kafka:29092
+      GROUP_ID: hw02-connect
+      CONFIG_STORAGE_TOPIC: connect_configs
+      OFFSET_STORAGE_TOPIC: connect_offsets
+      STATUS_STORAGE_TOPIC: connect_statuses
+      CONFIG_STORAGE_REPLICATION_FACTOR: "1"
+      OFFSET_STORAGE_REPLICATION_FACTOR: "1"
+      STATUS_STORAGE_REPLICATION_FACTOR: "1"
+      KEY_CONVERTER: org.apache.kafka.connect.json.JsonConverter
+      VALUE_CONVERTER: org.apache.kafka.connect.json.JsonConverter
+      KEY_CONVERTER_SCHEMAS_ENABLE: "false"
+      VALUE_CONVERTER_SCHEMAS_ENABLE: "false"
+      HEAP_OPTS: "-Xmx384M -Xms256M"
+    ports:
+      - "8083:8083"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8083/connectors >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
 
-  etcd3:
-    image: quay.io/coreos/etcd:v3.5.9
-    container_name: etcd3
-    restart: unless-stopped
+  debezium-init:
+    image: hw02-tools:latest
+    container_name: hw02-debezium-init
+    restart: "no"
+    depends_on:
+      debezium:
+        condition: service_healthy
+      hw01-init:
+        condition: service_completed_successfully
     environment:
-      ETCD_NAME: etcd3
-      ETCD_INITIAL_ADVERTISE_PEER_URLS: http://etcd3:2380
-      ETCD_LISTEN_PEER_URLS: http://0.0.0.0:2380
-      ETCD_LISTEN_CLIENT_URLS: http://0.0.0.0:2379
-      ETCD_ADVERTISE_CLIENT_URLS: http://etcd3:2379
-      ETCD_INITIAL_CLUSTER_TOKEN: etcd-cluster-hw01
-      ETCD_INITIAL_CLUSTER: etcd1=http://etcd1:2380,etcd2=http://etcd2:2380,etcd3=http://etcd3:2380
-      ETCD_INITIAL_CLUSTER_STATE: new
+      DEBEZIUM_URL: http://debezium:8083
+      PG_HOST: postgres
+      PG_PORT: "5432"
+      DEBEZIUM_PG_USER: "${DEBEZIUM_PG_USER:-debezium}"
+      DEBEZIUM_PG_PASSWORD: "${DEBEZIUM_PG_PASSWORD:-debezium}"
     volumes:
-      - etcd3_data:/etcd-data
+      - ./scripts:/app/scripts:ro
+    command: ["python3", "/app/scripts/register_connectors.py"]
 
-  patroni1:
-    build:
-      context: .
-      dockerfile: Dockerfile.patroni
-    image: my-patroni:18
-    container_name: patroni1
+  # === Потоковый sink: Kafka -> iceberg.raw.cdc_events (s3://raw/) ===
+  kafka-to-s3:
+    image: hw02-tools:latest
+    container_name: hw02-kafka-to-s3
     restart: unless-stopped
-    ports:
-      - "8008:8008"
     depends_on:
-      - etcd1
-      - etcd2
-      - etcd3
+      init-dwh:
+        condition: service_completed_successfully
+      debezium-init:
+        condition: service_completed_successfully
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      KAFKA_SINK_GROUP: hw02-kafka-to-s3
+      TRINO_HOST: trino
+      TRINO_PORT: "8080"
+      TRINO_USER: "${TRINO_USER:-admin}"
+      TRINO_CATALOG: "${TRINO_CATALOG:-iceberg}"
+      SINK_BATCH_SIZE: "800"
+      SINK_FLUSH_INTERVAL_SEC: "2.5"
     volumes:
-      - patroni1_data:/var/lib/postgresql/data
-    entrypoint:
-      - "bash"
-      - "-c"
-      - "umask 0077 && chown -R postgres:postgres /var/lib/postgresql && chmod 700 /var/lib/postgresql /var/lib/postgresql/data 2>/dev/null || true && exec gosu postgres patroni /etc/patroni/patroni1.yml"
+      - ./scripts:/app/scripts:ro
+    command: ["python3", "/app/scripts/kafka_to_s3.py"]
 
-  patroni2:
-    build:
-      context: .
-      dockerfile: Dockerfile.patroni
-    image: my-patroni:18
-    container_name: patroni2
-    restart: unless-stopped
+  # === Автоматическая первая загрузка DDS после попадания snapshot в raw ===
+  initial-load:
+    image: hw02-tools:latest
+    container_name: hw02-initial-load
+    restart: "no"
     depends_on:
-      - etcd1
-      - etcd2
-      - etcd3
+      init-dwh:
+        condition: service_completed_successfully
+      debezium-init:
+        condition: service_completed_successfully
+      kafka-to-s3:
+        condition: service_started
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      TRINO_HOST: trino
+      TRINO_PORT: "8080"
+      TRINO_USER: "${TRINO_USER:-admin}"
+      TRINO_CATALOG: "${TRINO_CATALOG:-iceberg}"
     volumes:
-      - patroni2_data:/var/lib/postgresql/data
-    entrypoint:
-      - "bash"
-      - "-c"
-      - "umask 0077 && chown -R postgres:postgres /var/lib/postgresql && chmod 700 /var/lib/postgresql /var/lib/postgresql/data 2>/dev/null || true && exec gosu postgres patroni /etc/patroni/patroni2.yml"
-
-  patroni3:
-    build:
-      context: .
-      dockerfile: Dockerfile.patroni
-    image: my-patroni:18
-    container_name: patroni3
-    restart: unless-stopped
-    depends_on:
-      - etcd1
-      - etcd2
-      - etcd3
-    volumes:
-      - patroni3_data:/var/lib/postgresql/data
-    entrypoint:
-      - "bash"
-      - "-c"
-      - "umask 0077 && chown -R postgres:postgres /var/lib/postgresql && chmod 700 /var/lib/postgresql /var/lib/postgresql/data 2>/dev/null || true && exec gosu postgres patroni /etc/patroni/patroni3.yml"
-
-  haproxy:
-    build:
-      context: .
-      dockerfile: Dockerfile.haproxy
-    image: my-haproxy:latest
-    container_name: haproxy
-    restart: unless-stopped
-    ports:
-      - "5000:5000"
-      - "5001:5001"
-      - "7000:7000"
-    depends_on:
-      - patroni1
-      - patroni2
-      - patroni3
-
-  pgbouncer:
-    build:
-      context: .
-      dockerfile: Dockerfile.pgbouncer
-    image: my-pgbouncer:latest
-    container_name: pgbouncer
-    restart: unless-stopped
-    ports:
-      - "6432:6432"
-    depends_on:
-      - haproxy
-    entrypoint: ["pgbouncer", "/etc/pgbouncer/pgbouncer.ini"]
+      - ./scripts:/app/scripts:ro
+    command: ["python3", "/app/scripts/initial_load.py"]
 
 volumes:
-  etcd1_data:
-  etcd2_data:
-  etcd3_data:
-  patroni1_data:
-  patroni2_data:
-  patroni3_data:
+  pg_data:
+  minio_data:
+  iceberg_catalog_data:
+  kafka_data:

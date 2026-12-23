@@ -6,6 +6,7 @@ Supports --seed N (deterministic) and --receipts M (delta generation).
 """
 
 import argparse
+import os
 import random
 import sys
 from datetime import datetime, timedelta, timezone, date
@@ -17,6 +18,15 @@ import yaml
 from pathlib import Path
 
 def _load_db_config():
+    env_map = {
+        "crm": os.getenv("HW02_CRM_WRITE_DSN"),
+        "catalog": os.getenv("HW02_CATALOG_WRITE_DSN"),
+        "pos": os.getenv("HW02_POS_WRITE_DSN"),
+        "wms": os.getenv("HW02_WMS_WRITE_DSN"),
+    }
+    if all(env_map.values()):
+        return env_map
+
     sub_path = Path(__file__).resolve().parent.parent / "hw01_submission.yaml"
     if sub_path.exists():
         try:

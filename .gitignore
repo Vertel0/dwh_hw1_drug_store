@@ -39,3 +39,9 @@ Thumbs.db
 .idea/
 *.swp
 *.swo
+
+# Temporary checker reports & local overrides
+static.json
+scenario.json
+hw02_submission.win.yaml
+hw02_submission.local.yaml
